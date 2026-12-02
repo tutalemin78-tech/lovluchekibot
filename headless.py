@@ -10,12 +10,21 @@
 """
 from __future__ import annotations
 
+import asyncio
+import gc
 import os
 import signal
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+
+try:  # быстрый цикл событий (Linux); если не установлен — работаем на обычном
+    import uvloop
+
+    asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
+except ImportError:
+    pass
 
 from core.engine import Engine
 from core.storage import MAX_ACCOUNTS, Store
@@ -41,6 +50,9 @@ def load_sessions() -> list[str]:
 
 
 def main() -> None:
+    gc.collect()
+    gc.freeze()                       # объекты запуска не участвуют в сборке мусора
+    gc.set_threshold(50000, 20, 20)   # реже паузы GC
     api_id = (os.environ.get("API_ID") or "").strip()
     api_hash = (os.environ.get("API_HASH") or "").strip()
     sessions = load_sessions()
@@ -51,6 +63,7 @@ def main() -> None:
     chats = {c.strip(): c.strip() for c in (os.environ.get("CHATS") or "").split(",") if c.strip()}
     store = Store()
     store.settings["monitor_all"] = not chats
+    store.settings["click_delay_ms"] = 0
     store.settings["proxy"] = (os.environ.get("PROXY") or "").strip()
     try:   # как часто (сек) принудительно перечитывать все чаты и сообщения; 0 = выкл.
         store.settings["safety_poll_sec"] = float(os.environ.get("SAFETY_POLL_SEC") or 1)
@@ -67,7 +80,7 @@ def main() -> None:
 
     engine = Engine(store)
     engine.log.connect(lambda lvl, acc, text: say(f"[{acc}] {text}"))
-    engine.claim_result.connect(lambda r: say(f"РЕЗУЛЬТАТ: {r['status']} {r['amount']} {r['service']} ({r['account']}, {r['ms']} мс)"))
+    engine.claim_result.connect(lambda r: say(f"РЕЗУЛЬТАТ: {r['status']} {r['amount']} {r['service']} ({r['account']}) забрал за {r['ms']} мс (запрос ушёл за {r.get('fire_ms') or r.get('send_ms')} мс)"))
 
     # Порт для Render — открываем сразу, чтобы деплой считался успешным
     class Health(BaseHTTPRequestHandler):
