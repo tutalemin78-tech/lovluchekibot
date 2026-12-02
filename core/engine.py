@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import html
+import os
 import re
 import threading
 import time
@@ -30,7 +31,7 @@ from .parser import (
 from .notifier import Notifier
 from .storage import SESSIONS_DIR, Store
 
-BOT_USERNAMES = ("send", "CryptoBot", "xrocket", "tonRocketBot", "wallet")
+BOT_USERNAMES = ("send", "CryptoBot", "xrocket", "tonRocketBot", "wallet", "laveshka")
 DIALOGS_REFRESH_SEC = 15   # как часто обновлять список чатов/каналов
 # Ошибки, после которых сессия мертва навсегда (повторное подключение бесполезно)
 FATAL_SESSION_ERRORS = {
@@ -64,6 +65,30 @@ def parse_proxy(value: str):
         "password": u.password,
         "rdns": True,
     }
+
+
+def _buttons(m):
+    for row in getattr(getattr(m, "reply_markup", None), "rows", None) or ():
+        yield from getattr(row, "buttons", None) or ()
+
+
+def _describe(m) -> str:
+    """Текст сообщения + кнопки (для диагностики)."""
+    btns = [f"[{b.text}{'→' + b.url if getattr(b, 'url', None) else ''}]" for b in _buttons(m)]
+    return " ".join(((getattr(m, "message", "") or "") + " " + " ".join(btns)).split())[:300]
+
+
+def _sent_id(res) -> int:
+    for u in getattr(res, "updates", None) or ():
+        if isinstance(u, types.UpdateMessageID):
+            return u.id
+    return 0
+
+
+NEW_UPDATES = (
+    types.UpdateNewMessage, types.UpdateNewChannelMessage,
+    types.UpdateEditMessage, types.UpdateEditChannelMessage,
+)
 
 
 class _Seen(set):
@@ -102,6 +127,9 @@ class AccountWorker:
         self.me = None
         self._rx_seq = 0                      # счётчик сообщений от ботов (для мгновенного пробуждения)
         self._waiters: list[asyncio.Future] = []
+        self.bot_in: dict[str, tuple] = {}                # username -> (InputUser, InputPeer) для мгновенной отправки
+        self.inbox: collections.deque = collections.deque(maxlen=300)   # [seq, bot_id, message, owner]
+        self._done = _Seen(40000)                         # уже обработанные сообщения (push/событие/опрос дают дубли)
         self.dialogs: dict[int, tuple[str, str]] = {}   # id чата -> (название, тип)
         self.dialogs_ts = 0.0                           # когда список чатов обновляли в последний раз
         self.last_event = 0.0                           # когда пришло последнее сообщение
@@ -140,6 +168,9 @@ class AccountWorker:
                 await self.client.disconnect()
                 return
             self.me = await self.client.get_me()
+            # Быстрый путь: сырые апдейты без построения событий Telethon. Обычные события — запасной
+            # независимый путь (дубли отсекает _ingest).
+            self.client.add_event_handler(self.on_raw, events.Raw(NEW_UPDATES))
             self.client.add_event_handler(self.on_new, events.NewMessage(incoming=True))
             self.client.add_event_handler(self.on_edit, events.MessageEdited(incoming=True))
             for cid, title in (self.acc.get("chats") or {}).items():
@@ -178,6 +209,7 @@ class AccountWorker:
                 ent = await self.client.get_entity(name)
                 self.bots[name.lower()] = ent
                 self.bot_ids.add(ent.id)
+                self.bot_in[name.lower()] = (utils.get_input_user(ent), utils.get_input_peer(ent))
             except Exception:  # noqa: BLE001
                 pass
 
@@ -345,6 +377,11 @@ class AccountWorker:
             except Exception:  # noqa: BLE001
                 pass
 
+    def _push_bot(self, uid: int, m) -> None:
+        """Ответ бота: кладём во входящие и мгновенно будим ожидающую активацию."""
+        self._poke()
+        self.inbox.append([self._rx_seq, uid, m, None])
+
     def _poke(self) -> None:
         """Пришло сообщение от бота — мгновенно будим ожидающую активацию."""
         self._rx_seq += 1
@@ -409,83 +446,150 @@ class AccountWorker:
             await asyncio.sleep(DIALOGS_REFRESH_SEC)
 
     # ---- обработчики ----
-    def _stamp(self, event) -> None:
-        self.last_event = time.time()
+    @staticmethod
+    def _lag(m) -> float:
+        """Сколько секунд прошло с публикации поста до того, как он до нас дошёл (точность ±1 с)."""
+        d = getattr(m, "edit_date", None) or getattr(m, "date", None)
         try:
-            if event.message.id > self._pushed.get(event.chat_id, 0):
-                self._pushed[event.chat_id] = event.message.id
+            return max(0.0, time.time() - d.timestamp()) if d else 0.0
         except Exception:  # noqa: BLE001
-            pass
+            return 0.0
 
-    async def on_new(self, event) -> None:
-        self._stamp(event)
-        if event.chat_id in self.bot_ids:
-            self._poke()
-        await self.handle(event.message, event.chat_id)
+    def _stamp(self, cid: int, mid: int) -> None:
+        self.last_event = time.time()
+        if mid > self._pushed.get(cid, 0):
+            self._pushed[cid] = mid
 
-    async def on_edit(self, event) -> None:
-        self._stamp(event)
-        if event.chat_id in self.bot_ids:
-            self._poke()
-        await self.handle(event.message, event.chat_id)
-
-    async def handle(self, msg, chat_id) -> None:
+    async def on_raw(self, upd) -> None:
+        t0 = time.perf_counter()
         try:
-            if not self.engine.running or not self.engine.watching(self.acc, chat_id):
-                return
-            if chat_id in self.bot_ids:
-                return
-            services = self.engine.settings.get("services", {})
-            links = [l for l in extract_links(msg) if services.get(l.service, True)]
-            if links:
-                for link in links:
-                    self.engine.spawn(self.claim(link, chat_id))
-                return
-            rej = rejected_links(msg)
-            if rej:
-                self.log("warn", f"Ссылка на бота есть, но не похожа на чек — пропущена: {rej[0]}")
-            # Запасной вариант: чек в виде callback-кнопки «Получить»
-            sender = getattr(msg, "sender_id", None)
-            via = getattr(msg, "via_bot_id", None)
-            if (sender in self.bot_ids or via in self.bot_ids) and msg.buttons:
-                key = ("callback", f"{chat_id}:{msg.id}")
-                if key in self.seen:
-                    return
-                self.seen.add(key)
-                if await self._press(msg, CLAIM_BTN_WORDS):
-                    self.log("ok", f"🖱 Нажата кнопка «Получить» в «{self.titles.get(chat_id, chat_id)}»")
+            m = upd.message
+            if isinstance(m, types.Message) and not m.out:
+                self._stamp(utils.get_peer_id(m.peer_id), m.id)
+            self._ingest(m, t0)
         except Exception as e:  # noqa: BLE001
             self.log("error", f"Ошибка обработки сообщения: {e!r}")
 
+    async def on_new(self, event) -> None:
+        t0 = time.perf_counter()
+        try:
+            self._stamp(event.chat_id, event.message.id)
+            self._ingest(event.message, t0)
+        except Exception as e:  # noqa: BLE001
+            self.log("error", f"Ошибка обработки сообщения: {e!r}")
+
+    on_edit = on_new
+
+    async def handle(self, msg, chat_id) -> None:
+        """Вызывается страховочным опросом для сообщений, которые push не доставил."""
+        try:
+            self._ingest(msg)
+        except Exception as e:  # noqa: BLE001
+            self.log("error", f"Ошибка обработки сообщения: {e!r}")
+
+    def _ingest(self, m, t0: float | None = None) -> None:
+        """Синхронный разбор: ответ бота -> inbox, пост с чеком -> мгновенная отправка /start."""
+        if not isinstance(m, types.Message) or m.out:
+            return
+        pid = m.peer_id
+        cid = utils.get_peer_id(pid)
+        mk = (cid, m.id, m.edit_date)
+        if mk in self._done:
+            return
+        self._done.add(mk)
+        t0 = t0 or time.perf_counter()
+        if isinstance(pid, types.PeerUser) and pid.user_id in self.bot_ids:
+            self._push_bot(pid.user_id, m)
+            return
+        eng = self.engine
+        if not eng.running or not eng.watching(self.acc, cid):
+            return
+        services = eng.settings.get("services", {})
+        links = [l for l in extract_links(m) if services.get(l.service, True)]
+        if links:
+            st = eng.settings
+            seen = self.seen if st.get("claim_all_accounts", True) else eng.global_seen
+            lag = self._lag(m)
+            for link in links:
+                key = (link.service, link.param)
+                if key in seen:
+                    continue
+                seen.add(key)
+                seq0 = self._rx_seq
+                pre, fire_ms = self._fire(link, t0)   # запрос уходит прямо сейчас, до создания задачи
+                eng.spawn(self.claim(link, cid, t0, key, seen, pre, fire_ms, lag, seq0))
+            return
+        rej = rejected_links(m)
+        if rej:
+            self.log("warn", f"Ссылка на бота есть, но не похожа на чек — пропущена: {rej[0]}")
+        # Запасной вариант: чек в виде callback-кнопки «Получить»
+        if not m.reply_markup:
+            return
+        frm = m.from_id.user_id if isinstance(m.from_id, types.PeerUser) else None
+        if m.via_bot_id in self.bot_ids or frm in self.bot_ids:
+            key = ("callback", f"{cid}:{m.id}")
+            if key not in self.seen:
+                self.seen.add(key)
+                eng.spawn(self._press_logged(m, cid))
+
+    async def _press_logged(self, m, cid: int) -> None:
+        if await self._press(m, CLAIM_BTN_WORDS):
+            self.log("ok", f"🖱 Нажата кнопка «Получить» в «{self.titles.get(cid, cid)}»")
+
+    def _fire(self, link: CheckLink, t0: float):
+        """Быстрый путь: /start кладётся в очередь отправки Telethon синхронно, прямо из обработчика
+        обновления — без задач, resolve и лишних await. -> (future | None, мс до постановки в очередь).
+        None — быстрый путь недоступен, тогда сработает обычная отправка."""
+        st = self.engine.settings
+        try:
+            if int(st.get("click_delay_ms") or 0) > 0 or self.client is None:
+                return None, 0.0
+            min_amount = float(st.get("min_amount") or 0)
+            if min_amount and link.amount and link.amount[0] < min_amount:
+                return None, 0.0
+            inp = self.bot_in.get(link.bot.lower())
+            if inp is None:
+                return None, 0.0
+            req = functions.messages.StartBotRequest(
+                bot=inp[0], peer=inp[1], start_param=link.param,
+                random_id=int.from_bytes(os.urandom(8), "big", signed=True),
+            )
+            fut = self.client._sender.send(req)
+            return fut, round((time.perf_counter() - t0) * 1000, 2)
+        except Exception:  # noqa: BLE001
+            return None, 0.0
+
     # ---- активация ----
-    async def claim(self, link: CheckLink, chat_id: int) -> None:
+    async def claim(self, link: CheckLink, chat_id: int, t0: float | None = None, key=None, seen=None,
+                    pre=None, fire_ms: float = 0.0, lag: float = 0.0, seq0: int | None = None) -> None:
+        t0 = t0 or time.perf_counter()
         eng = self.engine
         st = eng.settings
-        seen = self.seen if st.get("claim_all_accounts", True) else eng.global_seen
-        key = (link.service, link.param)
-        if key in seen:
-            return
-        seen.add(key)
-        t0 = time.perf_counter()
+        if key is None:
+            seen = self.seen if st.get("claim_all_accounts", True) else eng.global_seen
+            key = (link.service, link.param)
+            if key in seen:
+                return
+            seen.add(key)
         chat_title = self.titles.get(chat_id) or str(chat_id)
-        # лог — после отправки запроса, чтобы ничто не задерживало клик
-        asyncio.get_running_loop().call_soon(
-            self.log, "info", f"🎯 Чек {link.service} {link.amount_text or ''} найден в «{chat_title}» — активирую…")
 
         min_amount = float(st.get("min_amount") or 0)
         if min_amount and link.amount and link.amount[0] < min_amount:
             self.log("warn", f"Пропущен: сумма {link.amount_text} меньше порога {min_amount:g}")
-            self._record(link, chat_title, "skipped", "Меньше минимальной суммы", t0)
+            self._record(link, chat_title, "skipped", "Меньше минимальной суммы", t0, 0, 0.0, lag)
             return
 
         delay = int(st.get("click_delay_ms") or 0)
         if delay > 0:
             await asyncio.sleep(delay / 1000)
 
-        status, detail = "timeout", ""
+        status, detail, send_ms = "timeout", "", 0
         for attempt in range(1, max(1, int(st.get("retries", 3))) + 1):
+            first = attempt == 1
             try:
-                status, detail = await self._run_claim(link)
+                status, detail, sm = await self._run_claim(
+                    link, chat_title, t0, pre if first else None, seq0 if first else None, fire_ms)
+                send_ms = send_ms or sm
             except errors.FloodWaitError as e:
                 status, detail = "error", f"FloodWait {e.seconds}s"
                 if e.seconds <= 10:
@@ -496,6 +600,8 @@ class AccountWorker:
                 status, detail = "error", repr(e)
                 if type(e).__name__ == "UserIsBlockedError":   # аккаунт когда-то заблокировал бота — снимаем блок
                     await self._unblock_bots()
+                elif first and pre is not None:
+                    continue   # быстрый путь не сработал — сразу обычная отправка, без паузы
             if status in ("success", "fail"):
                 break
             self.log("warn", f"Попытка {attempt}: {status} {detail[:80]}")
@@ -503,11 +609,13 @@ class AccountWorker:
 
         if status not in ("success", "fail"):
             seen.discard(key)  # позволим повторить, если чек встретится снова
-        self._record(link, chat_title, status, detail, t0)
+        self._record(link, chat_title, status, detail, t0, send_ms, fire_ms, lag)
 
-    def _record(self, link: CheckLink, chat_title: str, status: str, detail: str, t0: float) -> None:
+    def _record(self, link: CheckLink, chat_title: str, status: str, detail: str, t0: float,
+                send_ms: int = 0, fire_ms: float = 0.0, lag: float = 0.0) -> None:
+        eng = self.engine
         ms = int((time.perf_counter() - t0) * 1000)
-        self.engine.stats[status] = self.engine.stats.get(status, 0) + 1
+        eng.stats[status] = eng.stats.get(status, 0) + 1
         amount = parse_amount(detail) if status == "success" else None
         amount = amount or link.amount
         rec = {
@@ -522,62 +630,123 @@ class AccountWorker:
             "status": status,
             "detail": " ".join((detail or "").split())[:300],
             "ms": ms,
+            "send_ms": send_ms,
+            "fire_ms": fire_ms,
+            "lag_s": round(lag, 1),
         }
         if status == "success":
+            if amount:
+                eng.earned[amount[1]] = eng.earned.get(amount[1], 0.0) + amount[0]
+            if not eng.best_ms or ms < eng.best_ms:
+                eng.best_ms = ms
             if is_confirmed_success(detail):
-                self.engine.notifier.notify_success(rec, self.describe())
-            self.log("ok", f"✅ Чек активирован! {rec['amount']} за {ms} мс")
+                eng.notifier.notify_success(rec, self.describe())
+            self.log("ok", f"✅ Чек забран за {ms} мс! {rec['amount']} {link.service} • запрос ушёл за "
+                           f"{fire_ms or send_ms} мс • Telegram принял за {send_ms} мс • пост дошёл через ~{lag:.0f} с")
         elif status == "fail":
             self.log("warn", f"⚠ Не удалось: {rec['detail'][:140]}")
         elif status == "skipped":
             pass
         else:
+            if status == "timeout":
+                eng.notifier.notify_unconfirmed(rec)
             self.log("error", f"❌ Ошибка/таймаут: {rec['detail'][:140]}")
-        self.engine.claim_result.emit(rec)
+        eng.claim_result.emit(rec)
 
-    async def _run_claim(self, link: CheckLink) -> tuple[str, str]:
+    async def _bot_entity(self, link: CheckLink):
+        ent = self.bots.get(link.bot.lower())
+        if ent is None:
+            assert self.client
+            ent = await self.client.get_entity(link.bot)
+            self.bots[link.bot.lower()] = ent
+            self.bot_ids.add(ent.id)
+            self.bot_in[link.bot.lower()] = (utils.get_input_user(ent), utils.get_input_peer(ent))
+        return ent
+
+    async def _send_start(self, link: CheckLink):
+        """Обычная отправка /start <param> (запасной путь). -> (сущность бота, id отправленного сообщения)"""
         assert self.client
-        client = self.client
+        ent = await self._bot_entity(link)
+        iu, ip = self.bot_in[link.bot.lower()]
+        try:
+            res = await self.client(functions.messages.StartBotRequest(
+                bot=iu, peer=ip, start_param=link.param,
+                random_id=int.from_bytes(os.urandom(8), "big", signed=True)))
+            return ent, _sent_id(res)
+        except (errors.FloodWaitError, errors.UserIsBlockedError):
+            raise
+        except Exception:  # noqa: BLE001  — как раньше: обычное сообщение «/start param»
+            sent = await self.client.send_message(ent, f"/start {link.param}", parse_mode=None)
+            return ent, sent.id
+
+    async def _run_claim(self, link: CheckLink, chat_title: str, t0: float, pre=None, seq0=None,
+                         fire_ms: float = 0.0) -> tuple[str, str, int]:
+        assert self.client
+        seq0 = self._rx_seq if seq0 is None else seq0
+        if pre is not None:
+            res = await pre
+            ent, sent_id = self.bots[link.bot.lower()], _sent_id(res)
+        else:
+            ent, sent_id = await self._send_start(link)
+        send_ms = int((time.perf_counter() - t0) * 1000)
+        self.log("info", f"🎯 {link.service} {link.amount_text or ''} «{chat_title}» [{link.kind}] — "
+                         f"запрос ушёл за {fire_ms or send_ms} мс, Telegram принял за {send_ms} мс")
+        status, detail = await self._await_result(link, ent, seq0, sent_id)
+        return status, detail, send_ms
+
+    async def _await_result(self, link: CheckLink, ent, seq0: int, sent_id: int) -> tuple[str, str]:
+        """Событийное ожидание ответа бота: разбираем inbox по мере прихода. Если за секунду ничего
+        не пришло — дочитываем чат с ботом (на случай потерянного push-обновления)."""
+        assert self.client
         st = self.engine.settings
-        bot = self.bots.get(link.bot.lower()) or await client.get_input_entity(link.bot)
-        sent = await client.send_message(bot, f"/start {link.param}", parse_mode=None)
+        uid = ent.id
+        me = object()
         deadline = time.monotonic() + float(st.get("reply_timeout", 15))
-        handled: set = set()
-        clicked: set[int] = set()
-        subscribed = False
-        last = ""
-        while time.monotonic() < deadline:
-            seq = self._rx_seq
-            msgs = await client.get_messages(bot, limit=8, min_id=sent.id)
-            for m in sorted(msgs, key=lambda x: x.id):
-                if m.out:
+        cursor, last, subscribed = seq0, "", False
+        pressed: set[int] = set()
+        while True:
+            mark = self._rx_seq
+            for e in list(self.inbox):
+                seq, u, m, owner = e
+                if seq <= cursor or u != uid or owner not in (None, me):
                     continue
-                sig = (m.id, m.edit_date)
-                if sig in handled:
-                    continue
-                handled.add(sig)
-                text = m.raw_text or ""
-                last = text or last
+                cursor = seq
+                text = m.message or ""
+                last = _describe(m) or last
                 verdict = classify(text)
                 if verdict == "success":
+                    e[3] = me
                     return "success", text
                 if verdict == "retry":
+                    e[3] = me
                     return "error", "Бот просит повторить: " + text
                 if verdict == "fail":
+                    e[3] = me
                     return "fail", text
                 if verdict == "captcha":
+                    e[3] = me
                     return "fail", "Требуется капча: " + text
                 if verdict == "subscribe":
                     if st.get("auto_subscribe", True) and not subscribed:
                         subscribed = True
+                        e[3] = me
                         await self._subscribe_and_check(m)
                         continue
                     return "fail", "Нужна подписка: " + text
-                if m.buttons and m.id not in clicked:
-                    clicked.add(m.id)
-                    await self._press(m, CLAIM_BTN_WORDS)
-            await self._wait_reply(0.25, seq)
-        return "timeout", last
+                if m.reply_markup and m.id not in pressed:
+                    pressed.add(m.id)
+                    e[3] = me
+                    self.engine.spawn(self._press(m, CLAIM_BTN_WORDS))   # не ждём ответ бота на клик
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return "timeout", last or "бот не ответил"
+            await self._wait_reply(min(left, 1.0), mark)
+            if self._rx_seq == mark and sent_id:
+                try:
+                    for m in await self.client.get_messages(ent, limit=8, min_id=sent_id):
+                        self._ingest(m)
+                except Exception:  # noqa: BLE001
+                    pass
 
     async def _unblock_bots(self) -> None:
         for ent in list(self.bots.values()):
@@ -587,40 +756,46 @@ class AccountWorker:
                 pass
 
     async def _press(self, m, words) -> bool:
-        for i, row in enumerate(m.buttons or []):
-            for j, b in enumerate(row):
-                if getattr(b, "data", None) and any(w in (b.text or "").lower() for w in words):
+        """Нажатие callback-кнопки сырым запросом (работает и для сообщений из апдейтов)."""
+        try:
+            assert self.client
+            for b in _buttons(m):
+                data = getattr(b, "data", None)
+                if data and any(w in (b.text or "").lower() for w in words):
+                    peer = await self.client.get_input_entity(m.peer_id)
                     try:
-                        await m.click(i, j)
+                        await self.client(functions.messages.GetBotCallbackAnswerRequest(
+                            peer=peer, msg_id=m.id, data=data))
                     except Exception:  # noqa: BLE001  (таймаут ответа бота — это нормально)
                         pass
                     return True
+        except Exception as e:  # noqa: BLE001
+            self.log("warn", f"Не удалось нажать кнопку: {e!r}")
         return False
 
     async def _subscribe_and_check(self, m) -> None:
         assert self.client
         client = self.client
         joined = 0
-        for row in m.buttons or []:
-            for b in row:
-                url = getattr(b, "url", None)
-                if not url or "start=" in url:
+        for b in _buttons(m):
+            url = getattr(b, "url", None)
+            if not url or "start=" in url:
+                continue
+            try:
+                inv = re.search(r"t\.me/(?:\+|joinchat/)([\w-]+)", url)
+                if inv:
+                    await client(functions.messages.ImportChatInviteRequest(inv.group(1)))
+                    joined += 1
                     continue
-                try:
-                    inv = re.search(r"t\.me/(?:\+|joinchat/)([\w-]+)", url)
-                    if inv:
-                        await client(functions.messages.ImportChatInviteRequest(inv.group(1)))
-                        joined += 1
-                        continue
-                    pub = re.search(r"t\.me/([A-Za-z0-9_]{4,})/?(?:\d+)?$", url)
-                    if pub and not pub.group(1).lower().endswith("bot"):
-                        ent = await client.get_input_entity(pub.group(1))
-                        await client(functions.channels.JoinChannelRequest(ent))
-                        joined += 1
-                except errors.UserAlreadyParticipantError:
-                    pass
-                except Exception as e:  # noqa: BLE001
-                    self.log("warn", f"Не удалось подписаться ({url}): {e!r}")
+                pub = re.search(r"t\.me/([A-Za-z0-9_]{4,})/?(?:\d+)?$", url)
+                if pub and not pub.group(1).lower().endswith("bot"):
+                    ent = await client.get_input_entity(pub.group(1))
+                    await client(functions.channels.JoinChannelRequest(ent))
+                    joined += 1
+            except errors.UserAlreadyParticipantError:
+                pass
+            except Exception as e:  # noqa: BLE001
+                self.log("warn", f"Не удалось подписаться ({url}): {e!r}")
         if joined:
             self.log("info", f"Подписался на {joined} канал(ов), проверяю…")
         await asyncio.sleep(0.5)
@@ -644,6 +819,8 @@ class Engine(QObject):
         self.notifier = Notifier(self)
         self._startup_reported = False
         self.stats: dict[str, int] = {}
+        self.earned: dict[str, float] = {}      # сумма полученного по тикерам с запуска
+        self.best_ms = 0                        # лучший результат «забрал за»
         self.started_at = time.time()
         self._tasks: set[asyncio.Task] = set()
         self._watchdog: asyncio.Task | None = None
@@ -755,6 +932,8 @@ class Engine(QObject):
             f"🟢 Активных аккаунтов: <b>{online}/{len(workers)}</b>",
             f"⏱ Работаю: {up // 3600} ч {up % 3600 // 60} мин",
             f"🎯 Чеков активировано: <b>{done}</b> • неудачных попыток: {failed}",
+            f"💼 Получено с запуска: {' + '.join(f'{v:.6g} {t}' for t, v in self.earned.items()) or '—'}"
+            + (f" • 🏆 лучшее: {self.best_ms} мс" if self.best_ms else ""),
             "⚡ Ловлю сообщения мгновенно (push)" + (f" + страховочная проверка каждые {interval:g} с" if interval > 0 else ""),
         ]
         parts, cur = [], "\n".join(head)

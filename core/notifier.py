@@ -21,7 +21,7 @@ OWNER_ID = int(os.environ.get("OWNER_ID") or 7383168722)                        
 # =======================================================================
 
 API_URL = "https://api.telegram.org/bot{token}/sendMessage"
-SERVICE_NAMES = {"cryptobot": "CryptoBot", "xrocket": "xRocket", "wallet": "Wallet"}
+SERVICE_NAMES = {"cryptobot": "CryptoBot", "xrocket": "xRocket", "wallet": "Wallet", "laveshka": "Laveshka"}
 
 
 class Notifier:
@@ -61,10 +61,28 @@ class Notifier:
             f"🏦 Сервис: {e(service)}",
             f"👤 Активировал аккаунт: <b>{e(who)}</b>",
             f"💬 Источник: {e(str(rec.get('chat') or '—'))}",
-            f"⚡ Скорость: {int(rec.get('ms') or 0)} мс",
+            f"⚡ Забрал за <b>{int(rec.get('ms') or 0)} мс</b>",
+            f"📤 Запрос ушёл: {rec.get('fire_ms') or rec.get('send_ms') or 0} мс • Telegram принял: {int(rec.get('send_ms') or 0)} мс",
+            f"📡 Пост дошёл через ~{rec.get('lag_s', 0):g} с после публикации",
+            f"💼 Всего с запуска: {e(' + '.join(f'{v:.6g} {t}' for t, v in self.engine.earned.items()) or '—')}",
             f"🕒 {e(str(rec.get('time') or ''))}",
         ]
         self.notify("\n".join(lines))
+
+    def notify_unconfirmed(self, rec: dict) -> None:
+        """Чек поймали и отправили на активацию, но бот не подтвердил результат."""
+        e = html.escape
+        service = SERVICE_NAMES.get(rec.get("service", ""), rec.get("service", "") or "—")
+        self.notify("\n".join([
+            "⚠️ <b>Чек пойман, подтверждения нет</b>",
+            "",
+            f"💰 Сумма: <b>{e(rec.get('amount') or '—')}</b>",
+            f"🏦 Сервис: {e(service)}",
+            f"👤 Аккаунт: {e(str(rec.get('account') or '—'))}",
+            f"💬 Источник: {e(str(rec.get('chat') or '—'))}",
+            f"⚡ Запрос ушёл за {rec.get('fire_ms') or rec.get('send_ms') or 0} мс, Telegram принял за {int(rec.get('send_ms') or 0)} мс",
+            f"ℹ️ {e(str(rec.get('detail') or '')[:200])}",
+        ]))
 
     def notify_startup(self, accounts: list[dict]) -> None:
         e = html.escape

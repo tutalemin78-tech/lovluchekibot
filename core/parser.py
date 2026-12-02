@@ -12,26 +12,32 @@ BOT_SERVICES = {
     "tonrocketbot": "xrocket",
     "wallet": "wallet",
     "xrocketbot": "xrocket",
+    "laveshka": "laveshka",
 }
 
 # Префиксы start-параметров
 ACCEPT_PREFIX = {
     "cryptobot": ("CQ",),
-    "xrocket": ("mc_", "c_", "ch_", "mch_", "t_"),
+    "xrocket": ("t_", "mci_", "mc_", "ci_", "c_", "ch_", "mch_"),
     "wallet": ("C-", "c-"),
+    "laveshka": ("chq_", "chm_", "chk_", "cq_"),
 }
 REJECT_PREFIX = {
     "cryptobot": ("IV", "iv", "ref", "BU"),
-    "xrocket": ("inv_", "ref", "r_"),
+    "xrocket": ("inv_", "ref", "r_", "wallet_", "i_"),
     "wallet": ("WV", "wv"),
+    "laveshka": ("ref", "inv"),
 }
 
+# t.me/bot?start=…  и  t.me/bot[/app]?startapp=…  (mini app); домен любой (t.me / telegram.me / telegram.dog …)
 LINK_RE = re.compile(
-    r"(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/(?P<bot>[A-Za-z0-9_]+)/?\?start=(?P<param>[A-Za-z0-9_\-]+)",
+    r"(?:https?://)?(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}/(?P<bot>[A-Za-z0-9_]+)(?:/[A-Za-z0-9_]+)?"
+    r"\?(?:[A-Za-z0-9_=&\-]*?&)?(?P<kind>startapp|start)=(?P<param>[A-Za-z0-9_\-]+)",
     re.I,
 )
 TG_RE = re.compile(
-    r"tg://resolve\?domain=(?P<bot>[A-Za-z0-9_]+)&start=(?P<param>[A-Za-z0-9_\-]+)", re.I
+    r"tg://resolve\?domain=(?P<bot>[A-Za-z0-9_]+)(?:&appname=[A-Za-z0-9_]+)?&(?P<kind>startapp|start)=(?P<param>[A-Za-z0-9_\-]+)",
+    re.I,
 )
 
 TICKERS = [
@@ -84,6 +90,8 @@ class CheckLink:
     param: str        # start-параметр
     label: str = ""   # текст кнопки
     amount: tuple | None = None   # (значение, тикер)
+    kind: str = "start"           # start | startapp (mini app)
+    url: str = ""                 # исходная ссылка (для диагностики)
 
     @property
     def amount_text(self) -> str:
@@ -120,50 +128,37 @@ def _accept(service: str, param: str, hinted: bool) -> bool:
     return hinted  # неизвестный формат — берём, если рядом слова «получить/чек» или сумма
 
 
+def _text_of(message) -> str:
+    return getattr(message, "raw_text", None) or getattr(message, "message", None) or ""
+
+
 def _candidates(message) -> list[tuple[str, str]]:
-    """Возвращает список (url, подпись) из кнопок, сущностей и текста сообщения."""
+    """(url, подпись) из кнопок, сущностей и текста. Работает и с сырым TL-сообщением из апдейта,
+    и с объектом Telethon Message (он наследует те же поля)."""
     out: list[tuple[str, str]] = []
-
     try:
-        rows = message.buttons or []
-    except Exception:
-        rows = []
-    for row in rows:
-        for b in row:
-            url = getattr(b, "url", None)
-            if url:
-                out.append((url, getattr(b, "text", "") or ""))
-
-    try:  # сырая разметка: работает, даже когда message.buttons вернул None
-        markup = getattr(message, "reply_markup", None)
-        for row in getattr(markup, "rows", None) or []:
-            for b in getattr(row, "buttons", None) or []:
+        for row in getattr(getattr(message, "reply_markup", None), "rows", None) or ():
+            for b in getattr(row, "buttons", None) or ():
                 url = getattr(b, "url", None)
                 if url:
                     out.append((url, getattr(b, "text", "") or ""))
     except Exception:
         pass
-
-    text = message.raw_text or ""
     try:
-        for ent, ent_text in message.get_entities_text():
+        for ent in getattr(message, "entities", None) or ():
             url = getattr(ent, "url", None)
             if url:
-                out.append((url, ent_text))
-            elif ent.__class__.__name__ == "MessageEntityUrl":
-                out.append((ent_text, ""))
+                out.append((url, ""))
     except Exception:
         pass
-
-    for m in LINK_RE.finditer(text):
-        out.append((m.group(0), ""))
-    for m in TG_RE.finditer(text):
-        out.append((m.group(0), ""))
+    text = _text_of(message)
+    for rx in (LINK_RE, TG_RE):
+        out += [(m.group(0), "") for m in rx.finditer(text)]
     return out
 
 
 def extract_links(message) -> list[CheckLink]:
-    text = message.raw_text or ""
+    text = _text_of(message)
     result: list[CheckLink] = []
     seen: set[tuple[str, str]] = set()
     for url, label in _candidates(message):
@@ -183,7 +178,7 @@ def extract_links(message) -> list[CheckLink]:
             continue
         seen.add(key)
         amount = parse_amount(label) or parse_amount(text)
-        result.append(CheckLink(service, bot, param, label, amount))
+        result.append(CheckLink(service, bot, param, label, amount, m.group("kind").lower(), url))
     return result
 
 
